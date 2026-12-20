@@ -1,0 +1,37 @@
+I've written the alternative approach as two sd-scripts network modules. Both run through your normal train_network setup, so dataset, caching, timestep sampling and loss weighting are exactly what your real training uses. All 22 tests in test_measure.py pass on CPU, including against a small instance of the real Anima model with gradient checkpointing on. I haven't run it on the real model, a GPU or your data, so your first run is the real test.
+
+Stage 1: lora_anima_measure measures instead of training. Each target module gets a probe that changes nothing in the model but records its full weight gradient on every backward pass. The probe's own gradient is exactly zero, so the optimizer step does nothing. The backward pass also stops at block 14, so each step costs about the same as a recipe-5 training step. At save time it writes:
+
+<name>.safetensors: a zero-shot LoRA built straight from the measured gradient, with no training. Its strength is the least certain part, so set it by eye.
+<name>-basis.safetensors: the style-orthogonal directions that stage 2 uses.
+A table in the log with a coherence score per module: how consistently the steps agreed (1 means every step agreed, 1/steps means pure noise). If it's near the noise level, measure for more steps.
+
+If you set no patterns it defaults to your recipe-5 modules. Your usual include/exclude patterns work too.
+
+Stage 2: lora_anima_core trains only a tiny core per module. It reuses the measured directions and learns only a k×k matrix per module: 18 modules at rank 4 is 288 parameters. The directions are already orthogonal to the style refs, so every update stays debiased with no projection step. It saves a normal LoRA, and --network_weights can resume from it.
+
+Suggested first run for bdl (keep your usual dataset and config settings):
+
+# 1. measure (~one pass over the dataset; lr doesn't matter)
+--network_module networks.lora_anima_measure --optimizer_type AdamW --learning_rate 1e-4
+--max_train_steps 300 --output_name bdl-measure
+--network_args "measure_style_refs=['/abs/urusan-reg-AB10-01.safetensors','/abs/urusan-reg-AB10-01-rerun.safetensors']"
+
+# 2. render bdl-measure.safetensors at strengths ~0.5 to 3
+
+# 3. train the core
+--network_module networks.lora_anima_core --network_dim 4 --max_train_steps 400
+--network_args "core_basis=/abs/bdl-measure-basis.safetensors" "core_init=zeroshot"
+
+For stage 3, a learning rate around 1e-3 with AdamW, or Prodigy, is a reasonable guess. Compare the result with your pruned recipe-5 file and with a direct recipe-5 run at the same step count. core_init=zeroshot starts from the measured direction instead of zero, which should save steps.
+
+What the toy tests showed:
+
+The captured gradients match autograd exactly, with and without checkpointing and inside real Anima blocks. The model's outputs and weights never change during measurement.
+With no training, the zero-shot LoRA at its best strength cut the toy loss from 1.59 to 0.94. It doesn't recover the teacher's exact weights, because the first gradient in a multi-layer network mixes in errors caused by other modules. That's why stage 2 exists.
+A rank-2 core with 16 parameters matched the best style-free loss the toy allows. The trained update stayed orthogonal to the style refs to within about 1e-7.
+The saved core LoRA gives identical outputs when loaded through sd-scripts.
+
+Compute: about 300 measurement steps plus 300–500 core steps, each about as expensive as a recipe-5 training step and about 15% cheaper than your current block-limited steps. That's against your usual 1,000–4,000 steps, if your first run bears it out.
+
+Memory: measurement holds the gradient sums for 18 modules (about 0.6 GB) plus some module inputs that gradient checkpointing would normally free, probably a few hundred MB more. Turning on measure_save_stats=true saves the raw sums, so you can try other ranks or zero-shot strengths offline with python lora_anima_measure.py <stats file> ... without measuring again.
